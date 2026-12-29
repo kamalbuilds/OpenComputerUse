@@ -72,6 +72,16 @@ fn settle() -> u64 {
     350
 }
 
+const STALE_NOTICE: &str = "The picture did not change after this action. The window may have \
+    stopped drawing while covered. It was not raised, so the user keeps their focus: check with the \
+    accessibility tree instead. Setting OCU_UNCOVER=1 on the server allows raising it.";
+
+/// Whether a covered window may be raised for a fresh picture. Off by default:
+/// for that moment the user's keystrokes go to the wrong app.
+fn uncover_allowed() -> bool {
+    std::env::var_os("OCU_UNCOVER").is_some_and(|v| v == "1")
+}
+
 impl Default for Observe {
     fn default() -> Self {
         Self {
@@ -457,13 +467,19 @@ impl Service {
                     })
                     .flatten();
                 // Pixel-identical after an action usually means a window that
-                // stopped drawing while covered: look again, uncovered.
+                // stopped drawing while covered. Uncovering it takes the front
+                // from the user mid-typing, so that is only done when asked.
+                let mut stale = None;
                 if let Some(shot) = &screenshot {
                     let unchanged = shot.window_id.is_some_and(|id| {
                         self.last_shots.lock().unwrap().get(&(session.clone(), id))
                             == Some(&shot.png)
                     });
-                    if unchanged {
+                    if unchanged && !uncover_allowed() {
+                        if !matches!(action, Action::Wait { .. }) {
+                            stale = Some(STALE_NOTICE.to_string());
+                        }
+                    } else if unchanged {
                         log::info!(
                             "screenshot unchanged after {:?}; capturing it uncovered",
                             action
@@ -488,7 +504,7 @@ impl Service {
                 Ok(Response::Performed {
                     screenshot,
                     ui_tree,
-                    notice: s.notice(),
+                    notice: s.notice().or(stale),
                 })
             }
         }

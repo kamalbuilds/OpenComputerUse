@@ -308,6 +308,26 @@ fn ax_readable(pid: i32, window: &WindowInfo) -> bool {
         .is_ok_and(|w| !w.elements("AXChildren").is_empty())
 }
 
+/// The running copy to attach to without asking macOS to open the app again.
+/// Its windows may be on another Space: opening the app would switch the
+/// user to that Space.
+/// Opening a running app sends it a reopen event, and some apps (ChatGPT)
+/// answer that by coming to the front even when opened in the background,
+/// which takes the user's typing for a moment. With several copies running,
+/// LaunchServices still chooses.
+fn attachable(
+    already: &[i32],
+    spec: &LaunchSpec,
+    has_window: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let &[pid] = already else { return None };
+    let plain = !spec.new_instance
+        && !spec.foreground
+        && spec.args.is_empty()
+        && spec.env.is_empty();
+    (plain && has_window(pid)).then_some(pid)
+}
+
 pub fn launch(spec: &LaunchSpec) -> Result<MacSession> {
     let front_before = frontmost_pid();
     let resolved = resolve(&spec.app)?;
@@ -327,6 +347,10 @@ pub fn launch(spec: &LaunchSpec) -> Result<MacSession> {
                     .collect()
                 })
                 .unwrap_or_default();
+            let running_copy = attachable(&already, spec, |pid| {
+                !capture::windows(pid).is_empty()
+            });
+            log::debug!("running: {already:?}, spec: {spec:?}, attaching to {running_copy:?}");
             // Chromium builds its web pages' accessibility trees only for an
             // assistive app it recognises, and stops rendering (and slows the
             // timers of) pages in windows it thinks are hidden, which ours are
@@ -384,7 +408,10 @@ pub fn launch(spec: &LaunchSpec) -> Result<MacSession> {
                 pages = Some(Box::new(c));
                 (child.id() as i32, true, Some(child), name)
             } else {
-                let pid = open_bundle(&bundle, &spec)?;
+                let pid = match running_copy {
+                    Some(pid) => pid,
+                    None => open_bundle(&bundle, &spec)?,
+                };
                 if let Some(id) = bundle_id(&bundle) {
                     let mut known = already.clone();
                     known.push(pid);
@@ -1316,6 +1343,22 @@ mod tests {
             assert!(is_bundle(app), "{app} should resolve to its bundle");
         }
         std::env::remove_var("OCU_BUNDLE");
+    }
+
+    #[test]
+    fn attaches_without_reopening_only_to_one_plain_running_copy() {
+        let plain = LaunchSpec::default();
+        assert_eq!(attachable(&[7], &plain, |_| true), Some(7));
+        assert_eq!(attachable(&[7], &plain, |_| false), None, "no window");
+        assert_eq!(attachable(&[], &plain, |_| true), None, "not running");
+        assert_eq!(attachable(&[7, 8], &plain, |_| true), None, "two copies");
+        for spec in [
+            LaunchSpec { new_instance: true, ..Default::default() },
+            LaunchSpec { foreground: true, ..Default::default() },
+            LaunchSpec { args: vec!["--x".into()], ..Default::default() },
+        ] {
+            assert_eq!(attachable(&[7], &spec, |_| true), None);
+        }
     }
 
     fn ms(n: u64) -> Duration {
